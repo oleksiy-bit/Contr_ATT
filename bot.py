@@ -1,505 +1,669 @@
 """
-Telegram-бот "Трекер середнього арифметичного" на aiogram 3.x.
+Contr_ATT - Telegram-бот для самоконтролю АТТ (середня тривалість розмови).
 
-Функціонал:
-  * /start -> інлайн-календар для вибору активної дати.
-  * Будь-яке текстове повідомлення з числом (кома або крапка) -> додається
-    до списку значень обраної дати, рахується нове середнє арифметичне.
-  * Бот порівнює нове середнє зі старим і відповідає випадковою фразою
-    з одного з трьох масивів (по 50 унікальних варіантів кожен):
-      - середнє зменшилось  -> PHRASES_DOWN (радість/схвалення)
-      - середнє збільшилось -> PHRASES_UP   (розчарування/жарт)
-      - середнє не змінилось -> PHRASES_SAME (нейтральна стабільність)
-  * Дані зберігаються в пам'яті процесу (in-memory), окремо на кожен chat_id.
-  * Для стабільної роботи на безкоштовному Render поруч із поллінгом
-    піднімається мінімальний aiohttp-сервер, що слухає $PORT (health-check),
-    а сам поллінг обгорнутий у цикл автоматичного перезапуску при збоях.
+Експерт обирає дату, вписує тривалість кожної розмови (у секундах або хв:сек),
+бот одразу рахує середнє за цю дату.
 
-Змінні середовища:
-  BOT_TOKEN  - обов'язково, токен бота від @BotFather.
-  PORT       - опційно, порт для health-check сервера (Render підставляє сам).
+Хостинг: Render (Web Service). Потрібна змінна середовища BOT_TOKEN.
 """
 
-from __future__ import annotations
-
 import asyncio
+import json
 import logging
 import os
 import random
-from calendar import monthrange
+import re
 from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
 )
-from aiohttp import web
 
 # --------------------------------------------------------------------------- #
-#  Базове налаштування
+#  Налаштування
 # --------------------------------------------------------------------------- #
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
-logger = logging.getLogger("avg-tracker-bot")
+TZ = ZoneInfo("Europe/Kyiv")
+DATA_FILE = Path(os.environ.get("DATA_FILE", "data.json"))
 
-BOT_TOKEN = "8634099013:AAFzmxEiJ9bbmMVm_CcBD7cLTSZEdKAPUPU"
-if not BOT_TOKEN:
-    raise RuntimeError(
-        "Не задано змінну середовища BOT_TOKEN. "
-        "Додайте її в налаштуваннях Render (Environment -> BOT_TOKEN)."
-    )
+BTN_DATE = "📅 Обрати дату"
+BTN_TODAY = "📆 Сьогодні"
+BTN_RESULT = "📋 Переглянути результати"
+BTN_HISTORY = "📈 Історія за 7 днів"
+BTN_UNDO = "↩️ Видалити останнє"
+BTN_CLEAR = "🗑 Очистити дату"
+BTN_GOAL = "🎯 Моя ціль"
+BTN_REMIND = "⏰ Нагадування"
 
-PORT = int(os.getenv("PORT", "10000"))
+ALL_BUTTONS = {BTN_DATE, BTN_TODAY, BTN_RESULT, BTN_HISTORY, BTN_UNDO, BTN_CLEAR, BTN_GOAL, BTN_REMIND}
 
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-dp = Dispatcher()
+# Старі назви кнопок - щоб у тих, у кого ще стара клавіатура, теж усе працювало
+OLD_BTN_ADD = "📊 Додати числа за дату"
 
-# In-memory сховище: {chat_id: {"date": "YYYY-MM-DD", "numbers": [float, ...]}}
-user_data: dict[int, dict] = {}
-
-MONTH_NAMES_UA = [
+MONTHS_GEN = [
+    "січень", "лютий", "березень", "квітень", "травень", "червень",
+    "липень", "серпень", "вересень", "жовтень", "листопад", "грудень",
+]
+MONTHS = [
     "Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень",
     "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень",
 ]
-WEEKDAYS_UA = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
+WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("att_bot")
+
+dp = Dispatcher()
+
+
+@dp.message.outer_middleware()
+async def cancel_goal_on_button(handler, event, data):
+    # Якщо людина натиснула кнопку замість введення цілі - скасовуємо очікування цілі
+    if event.text and (event.text.startswith("/") or event.text in ALL_BUTTONS):
+        u = DATA.get(str(event.chat.id))
+        if u and u.pop("awaiting_goal", None):
+            save_data()
+    return await handler(event, data)
 
 # --------------------------------------------------------------------------- #
-#  Масиви реакцій — по 50 унікальних варіантів у кожному
+#  Фрази (АТТ: менше = краще)
 # --------------------------------------------------------------------------- #
 
 PHRASES_DOWN = [
-    "Огонь! Середнє поповзло вниз 🔥",
-    "Ти сьогодні в ударі, показник тільки покращується! 🚀",
-    "Так тримати, прогрес наочний! 💪",
-    "Це вже схоже на систему, а не на випадковість 👏",
-    "Красиво! Тренд рухається в правильному напрямку 📉",
-    "Маленький крок — велике досягнення! ✨",
-    "От би так щодня — і результат не забариться 😎",
-    "Дисципліна робить свою справу 🙌",
-    "Ще трохи — і будеш задоволений результатом 😊",
-    "Оце я розумію прогрес! 🎉",
-    "Тенденція чудова, продовжуй у тому ж дусі 🌟",
-    "Крок за кроком до кращого показника 👣",
-    "Так, це саме те, що треба! ✅",
-    "Показник каже тобі: «Дякую!» 😄",
-    "Молодець, робота дає плоди 🍏",
-    "Це вже привід для маленького святкування 🎈",
-    "Прогрес не питає дозволу — він просто трапляється 😉",
-    "Ти на правильному шляху, не зупиняйся 🛤️",
-    "Кожне таке число — цеглинка в стіну успіху 🧱",
-    "Ну хто тут молодець? Ти молодець! 🏆",
-    "Це вже не випадковість, це результат 💯",
-    "Все йде як по маслу 🧈",
-    "Твоя старанність окупається 💵",
-    "Гарний рух вниз, продовжуй в тому ж темпі 📊",
-    "Оце справжня перемога над собою 🥇",
-    "Такими темпами скоро поб'єш власний рекорд 🏅",
-    "Приємно бачити, як старання конвертуються в результат 😌",
-    "Ще одна маленька перемога у скарбничку 💰",
-    "Ти сьогодні герой цієї статистики 🦸",
-    "Число зменшилось — настрій піднявся 📉➡️😄",
-    "Так і запишемо: сьогодні був продуктивний день 📝",
-    "Тримай темп, результат вражає 🔥",
-    "Оце так якісна робота над собою! 👍",
-    "Гарна динаміка, продовжуй в тому ж дусі 🌈",
-    "Скоро це стане приємною звичкою 🌱",
-    "Ти вже майже профі в цій справі 🎯",
-    "Впевнена хода до кращого результату 🚶➡️🏁",
-    "Це той випадок, коли менше — це більше 😉",
-    "Твої зусилля не залишились непоміченими 👀",
-    "Наступного разу буде ще краще, повір! 🌤️",
-    "Оце поворот подій — і дуже приємний 😍",
-    "Показник тане, як сніг навесні ❄️🌸",
-    "Дуже гідний результат, оплески! 👏👏👏",
-    "Ти впевнено рухаєшся до мети 🎯",
-    "Гарна новина для статистики дня 📰",
-    "Ще один плюс у скарбничку досягнень ➕",
-    "Це вже схоже на стабільний прогрес ✅",
-    "Так тримати — і результат тебе здивує 😄",
-    "Приємно бачити такий рух у правильному напрямку 🌟",
-    "Оце заслужена похвала: молодець! 🎉",
+    "Отак тримати! 💪", "Середнє пішло вниз - красота 🔥", "Чудова розмова, коротко і по суті 👏",
+    "Йдеш у правильному напрямку 🚀", "Ще трошки - і ціль твоя 🎯", "Оце рівень! 😎",
+    "АТТ тане на очах ❄️", "Майстерно! 🏆", "Так і треба, впевнено вниз 📉",
+    "Клієнт задоволений, АТТ теж 😉", "Супер темп ⚡", "Гарний дзвінок, рахую 👍",
+    "Видно досвід 💼", "Це вже стиль 🌟", "Ще один крок до цілі ✅",
+    "Скоро це стане приємною звичкою 🌱", "Ефективність росте 📊", "Браво! 👌",
+    "Чітко і швидко 🎯", "Продовжуй у тому ж дусі 🙌",
 ]
-
 PHRASES_UP = [
-    "Ой-ой, середнє поповзло вгору 📈😬",
-    "Ну ось, знову за старе... 🙄",
-    "Здається, хтось трохи розслабився 😅",
-    "Показник каже: «Ти забув про мене?» 😢",
-    "От тобі і прогрес... у зворотному напрямку 🙃",
-    "Це той момент, коли варто задуматись 🤔",
-    "Ну що ж, буває і так, завтра краще 🤷",
-    "Статистика трохи засмутилась сьогодні 😞",
-    "Здається, дисципліна взяла вихідний 🏖️",
-    "Ой, а могло бути й краще... 😬",
-    "Число росте, а настрій падає 📉😅",
-    "Ну хто ж так робить, га? 😏",
-    "Це не той напрямок, який ми обирали 🚧",
-    "Схоже, потрібна невелика перезарядка мотивації 🔋",
-    "Ех, а так гарно все починалось... 😔",
-    "Це тривожний дзвіночок, друже 🔔",
-    "Ну от, знову доведеться надолужувати 😤",
-    "Показник вирішив пожартувати не в твою користь 🎭",
-    "Здається, статистика на тебе трохи ображена 🥲",
-    "Ой, а куди поділась вчорашня рішучість? 🧐",
-    "Це той випадок, коли краще було промовчати 🤐",
-    "Число зростає швидше, ніж хотілося б 🚀😅",
-    "Схоже, сьогодні не твій день 😕",
-    "Ну от, знову довелось погіршити статистику 📊👎",
-    "Це маленька невдача, але не кінець світу 🌥️",
-    "Показник наче каже: «Я ж казав!» 😏",
-    "Трохи прикро, але завтра новий шанс 🌅",
-    "Ех, знову доведеться братись за старе 💪😅",
-    "Це не той рекорд, яким варто пишатись 🏆❌",
-    "Здається, комусь час взяти себе в руки 🧘",
-    "Ой, а могло б бути і гірше... хоча куди вже 😅",
-    "Число росте, а разом з ним і моє здивування 😲",
-    "Ну от, знову тема для роздумів на вечір 🌙",
-    "Це той сигнал, який не варто ігнорувати ⚠️",
-    "Схоже, потрібно трохи більше зусиль 💦",
-    "Ех, знову не туди пішло... 🙈",
-    "Це маленький крок назад, але не привід здаватись 🚶",
-    "Показник вирішив підняти планку... не в тому сенсі 😅",
-    "Ой, а я так сподівався на інше... 😢",
-    "Здається, це буде непроста розмова з собою 🗣️",
-    "Ну що ж, статистика має право на поганий день 📉😐",
-    "Це не той тренд, який хочеться бачити 📈🙅",
-    "Ех, знову доведеться коригувати плани 📝",
-    "Показник росте швидше за терпіння 😬",
-    "Ой, здається, вихідний був занадто розслаблюючим 🛋️",
-    "Це той момент, коли варто зробити висновки 🧠",
-    "Ну от, знову маленька пляма на статистиці 🖋️",
-    "Схоже, потрібна серйозна розмова з собою 🪞",
-    "Ех, а могло бути і краще, чесно кажучи 😌",
-    "Це не привід сумувати, а привід зібратись 💼",
+    "Ех, знову не туди пішло... 🙈", "Довгенька розмова вийшла 😅", "Нічого, наступна буде коротша 💪",
+    "Середнє підросло - пора пришвидшитись ⏱", "Ой, АТТ поповз угору 📈", "Буває, головне - не здаватись 🙂",
+    "Цей клієнт любить поговорити 😄", "Видихни і вперед, ще відіграємо 🔄", "Трошки зайшли в овертайм ⌛",
+    "Не страшно, наступний дзвінок все виправить 🛠", "Час підтиснути розмову 🤏", "Ну що ж, бій ще не закінчено ⚔️",
+    "Тримай фокус на суті розмови 🎯", "АТТ трохи загуляв 🚶", "Беремо реванш на наступному 🔥",
+    "Хм, довго... але ти впораєшся 💡", "Ще є час усе вирівняти 📉", "Не ідеально, але це поправимо 🔧",
+    "Сміливо на наступний, він буде кращим 🍀", "Тиск на газ, швидше до цілі 🏎",
 ]
-
 PHRASES_SAME = [
-    "Стабільність — це теж результат 🧘",
-    "Все залишилось на своєму місці ⚖️",
-    "Рівновага збережена 🎯",
-    "Ні вгору, ні вниз — просто пауза ⏸️",
-    "Показник вирішив трохи відпочити 😌",
-    "Стабільно, як швейцарський годинник ⏱️",
-    "Без змін, але й без погіршень — теж непогано 👌",
-    "Плато — теж частина шляху 🏔️",
-    "Все під контролем, без сюрпризів 🤖",
-    "Число вирішило залишитись на місці 📍",
-    "Стабільність — ознака майстерності 🎓",
-    "Нічого не змінилось, і це нормально 🙂",
-    "Рівний курс — теж курс 🧭",
-    "Показник взяв паузу для роздумів 🤔",
-    "Все як і вчора, спокійно і рівно 🌤️",
-    "Статус-кво збережено 📋",
-    "Ні перемога, ні поразка — просто рівновага ⚖️",
-    "Число вирішило побути на нейтральній території 🏳️",
-    "Стабільний результат — теж результат 📊",
-    "Все тримається на рівному кілі ⛵",
-    "Без різких рухів сьогодні 🧊",
-    "Показник у режимі очікування ⏳",
-    "Рівно, спокійно, без метушні 🍃",
-    "Все стабільно, як і має бути 🔒",
-    "Число не поспішає нікуди рухатись 🐢",
-    "Це такий собі день перепочинку для статистики 🛌",
-    "Стабільність — недооцінена перемога 🥈",
-    "Все залишається без змін, і це теж непогано 🌿",
-    "Показник вирішив трохи постояти на місці 🚦",
-    "Рівновага у всій красі ⚗️",
-    "Ні туди, ні сюди — просто стабільно 🔄",
-    "Число тримає позицію впевнено 🛡️",
-    "Все спокійно, як тиха гавань ⚓",
-    "Стабільність — це теж маленька перемога 🏅",
-    "Показник не поспішає з висновками 🧩",
-    "Рівний темп — теж темп 🏃",
-    "Все залишилось незмінним, і це факт 📌",
-    "Число взяло вихідний від змін 🏖️",
-    "Стабільно тримаємо курс 🧭",
-    "Все на своїх місцях, без несподіванок 🗂️",
-    "Показник вирішив побути консерватором сьогодні 🎩",
-    "Рівновага — теж мистецтво ⚖️",
-    "Число не поспішає нікуди, і це нормально 🐌",
-    "Все стабільно, можна видихнути 😮",
-    "Стабільність сьогодні в пріоритеті 🔐",
-    "Показник тримається на рівні, як і личить 📏",
-    "Все без змін, спокійно рухаємось далі ➡️",
-    "Число вирішило зробити паузу перед наступним кроком ⏭️",
-    "Стабільно, надійно, без сюрпризів 🛠️",
-    "Все залишилось як є — і це теж результат 🎢",
+    "Стабільність - ознака майстерності ⚖️", "Рівно як по лінійці 📏", "Тримаєш курс 🧭",
+    "Без змін - теж результат 🙂", "Ідеальний баланс 🧘", "Середнє на місці 👌",
+    "Стабільно, як швейцарський годинник ⌚", "Ні кроку назад 🛡", "Рівний темп 🎵", "Тримаєш планку 📌",
+]
+PHRASES_FIRST = [
+    "Перший дзвінок за дату записано ✍️", "Старт є! 🏁", "Почали 💪", "Поїхали! 🚀",
 ]
 
-# Захист від помилок у масивах — критично, щоб їх було рівно по 50.
-assert len(PHRASES_DOWN) == 50, f"PHRASES_DOWN має {len(PHRASES_DOWN)} елементів"
-assert len(PHRASES_UP) == 50, f"PHRASES_UP має {len(PHRASES_UP)} елементів"
-assert len(PHRASES_SAME) == 50, f"PHRASES_SAME має {len(PHRASES_SAME)} елементів"
-assert len(set(PHRASES_DOWN)) == 50, "У PHRASES_DOWN є дублікати"
-assert len(set(PHRASES_UP)) == 50, "У PHRASES_UP є дублікати"
-assert len(set(PHRASES_SAME)) == 50, "У PHRASES_SAME є дублікати"
+# --------------------------------------------------------------------------- #
+#  Зберігання даних (файл data.json)
+# --------------------------------------------------------------------------- #
+
+def load_data() -> dict:
+    if DATA_FILE.exists():
+        try:
+            return json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            log.exception("Не вдалось прочитати %s, починаю з порожніх даних", DATA_FILE)
+    return {}
+
+
+DATA: dict = load_data()
+
+
+def save_data() -> None:
+    tmp = DATA_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(DATA, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(DATA_FILE)
+
+
+def today() -> date:
+    return datetime.now(TZ).date()
+
+
+def get_user(chat_id: int) -> dict:
+    user = DATA.setdefault(str(chat_id), {})
+    user.setdefault("days", {})
+    return user
+
+
+def active_date(user: dict) -> date:
+    """
+    Активна дата. Якщо дату обирали вручну в інший день (напр. ще у вересні),
+    то з нового дня бот сам переходить на сьогодні - щоб дата не "застрягала".
+    """
+    t = today()
+    raw = user.get("active_date")
+    set_on = user.get("active_set_on")
+    if raw and set_on == t.isoformat():
+        return date.fromisoformat(raw)
+    user["active_date"] = t.isoformat()
+    user["active_set_on"] = t.isoformat()
+    return t
+
+
+def set_active_date(user: dict, d: date) -> None:
+    user["active_date"] = d.isoformat()
+    user["active_set_on"] = today().isoformat()
+
+
+def fmt_date(d: date) -> str:
+    return d.strftime("%d.%m.%Y")
+
+
+def fmt_num(x: float) -> str:
+    return f"{x:.0f}" if float(x).is_integer() else f"{x:.1f}"
+
+
+def avg(values: list) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def fmt_mmss(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s // 60}:{s % 60:02d}"
 
 
 # --------------------------------------------------------------------------- #
-#  Побудова інлайн-календаря
+#  Розбір чисел
 # --------------------------------------------------------------------------- #
 
-def build_calendar(year: int, month: int) -> InlineKeyboardMarkup:
-    """Будує клавіатуру-календар для заданого місяця/року."""
-    rows: list[list[InlineKeyboardButton]] = []
+NUM_RE = re.compile(r"^\d+([.,]\d+)?$")
+MMSS_RE = re.compile(r"^(\d{1,3}):([0-5]\d)$")
 
-    # Шапка з навігацією між місяцями.
-    rows.append(
-        [
-            InlineKeyboardButton(text="«", callback_data=f"cal_nav:{year}:{month}:prev"),
-            InlineKeyboardButton(
-                text=f"{MONTH_NAMES_UA[month - 1]} {year}", callback_data="cal_ignore"
-            ),
-            InlineKeyboardButton(text="»", callback_data=f"cal_nav:{year}:{month}:next"),
-        ]
+
+def parse_values(text: str) -> list[float] | None:
+    """
+    Приймає одне або кілька значень через пробіл / новий рядок / ';'.
+    Формати: 215, 215,5, 215.5 або хв:сек (3:35 -> 215 сек).
+    Повертає None, якщо хоч одне значення не схоже на число.
+    """
+    parts = [p for p in re.split(r"[\s;]+", text.strip()) if p]
+    if not parts:
+        return None
+    result = []
+    for p in parts:
+        m = MMSS_RE.match(p)
+        if m:
+            result.append(int(m.group(1)) * 60 + int(m.group(2)))
+            continue
+        if NUM_RE.match(p):
+            result.append(float(p.replace(",", ".")))
+            continue
+        return None
+    if any(v <= 0 or v > 36000 for v in result):
+        return None
+    return result
+
+
+# --------------------------------------------------------------------------- #
+#  Клавіатури
+# --------------------------------------------------------------------------- #
+
+def main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=BTN_DATE), KeyboardButton(text=BTN_TODAY)],
+            [KeyboardButton(text=BTN_RESULT), KeyboardButton(text=BTN_HISTORY)],
+            [KeyboardButton(text=BTN_UNDO), KeyboardButton(text=BTN_CLEAR)],
+            [KeyboardButton(text=BTN_GOAL), KeyboardButton(text=BTN_REMIND)],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="Впиши тривалість розмови, напр. 215 або 3:35",
     )
 
-    # Рядок днів тижня.
-    rows.append(
-        [InlineKeyboardButton(text=wd, callback_data="cal_ignore") for wd in WEEKDAYS_UA]
-    )
 
-    first_weekday, days_in_month = monthrange(year, month)  # Пн=0 ... Нд=6
-    row: list[InlineKeyboardButton] = [
-        InlineKeyboardButton(text=" ", callback_data="cal_ignore") for _ in range(first_weekday)
-    ]
+def build_calendar(year: int, month: int, user: dict) -> InlineKeyboardMarkup:
+    t = today()
+    rows = [[InlineKeyboardButton(text=f"{MONTHS[month - 1]} {year}", callback_data="cal_ignore")]]
+    rows.append([InlineKeyboardButton(text=w, callback_data="cal_ignore") for w in WEEKDAYS])
 
+    first = date(year, month, 1)
+    start_offset = first.weekday()
+    next_month = date(year + (month == 12), month % 12 + 1, 1)
+    days_in_month = (next_month - first).days
+
+    week = [InlineKeyboardButton(text=" ", callback_data="cal_ignore")] * start_offset
     for day in range(1, days_in_month + 1):
-        row.append(
-            InlineKeyboardButton(text=str(day), callback_data=f"cal_day:{year}:{month}:{day}")
-        )
-        if len(row) == 7:
-            rows.append(row)
-            row = []
+        d = date(year, month, day)
+        if d > t:
+            btn = InlineKeyboardButton(text="·", callback_data="cal_ignore")
+        else:
+            label = str(day)
+            if user["days"].get(d.isoformat()):
+                label = f"{day}✓"
+            if d == t:
+                label = f"[{label}]"
+            btn = InlineKeyboardButton(text=label, callback_data=f"cal_day:{d.isoformat()}")
+        week.append(btn)
+        if len(week) == 7:
+            rows.append(week)
+            week = []
+    if week:
+        week += [InlineKeyboardButton(text=" ", callback_data="cal_ignore")] * (7 - len(week))
+        rows.append(week)
 
-    if row:
-        row.extend(
-            InlineKeyboardButton(text=" ", callback_data="cal_ignore")
-            for _ in range(7 - len(row))
-        )
-        rows.append(row)
-
-    rows.append([InlineKeyboardButton(text="📍 Сьогодні", callback_data="cal_today")])
-
+    prev_y, prev_m = (year - 1, 12) if month == 1 else (year, month - 1)
+    next_y, next_m = (year + 1, 1) if month == 12 else (year, month + 1)
+    nav = [InlineKeyboardButton(text="«", callback_data=f"cal_nav:{prev_y}:{prev_m}")]
+    nav.append(InlineKeyboardButton(text="Сьогодні", callback_data=f"cal_day:{t.isoformat()}"))
+    if (next_y, next_m) <= (t.year, t.month):
+        nav.append(InlineKeyboardButton(text="»", callback_data=f"cal_nav:{next_y}:{next_m}"))
+    else:
+        nav.append(InlineKeyboardButton(text=" ", callback_data="cal_ignore"))
+    rows.append(nav)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
-    """Зсуває (рік, місяць) на delta місяців (delta = -1 або +1)."""
-    month += delta
-    if month == 0:
-        month = 12
-        year -= 1
-    elif month == 13:
-        month = 1
-        year += 1
-    return year, month
+# --------------------------------------------------------------------------- #
+#  Тексти
+# --------------------------------------------------------------------------- #
+
+def month_key(d: date) -> str:
+    return f"{d.year}-{d.month:02d}"
 
 
-def format_average_line(numbers: list[float]) -> str:
-    if not numbers:
+def get_goal(user: dict, d: date) -> float | None:
+    return user.get("goals", {}).get(month_key(d))
+
+
+def goal_line(a: float, goal: float) -> str:
+    diff = round(a - goal, 1)
+    if diff <= 0:
+        return f"✅ Ти в цілі ({fmt_num(goal)} сек): на {fmt_num(abs(diff))} сек краще"
+    return f"🎯 Ціль {fmt_num(goal)} сек: до цілі ще -{fmt_num(diff)} сек"
+
+
+def month_line(user: dict, d: date) -> str:
+    mk = month_key(d)
+    vals = [v for k, lst in user["days"].items() if k.startswith(mk) for v in lst]
+    if not vals:
         return ""
-    avg = sum(numbers) / len(numbers)
-    return f"\n📊 Поточне середнє: <b>{avg:.3f}</b> (записів: {len(numbers)})"
+    a = avg(vals)
+    line = f"\n🗓 За {MONTHS_GEN[d.month - 1]}: середнє <b>{fmt_num(round(a, 1))} сек</b> ({len(vals)} дзв.)"
+    goal = get_goal(user, d)
+    if goal:
+        line += "\n" + goal_line(a, goal)
+    else:
+        line += f"\n(Ціль на місяць не задана - кнопка «{BTN_GOAL}»)"
+    return line
 
+
+def day_summary(d: date, values: list, user: dict | None = None) -> str:
+    extra = month_line(user, d) if user else ""
+    if not values:
+        return f"📅 Дата: <b>{fmt_date(d)}</b>\nЩе немає жодного запису." + extra
+    a = avg(values)
+    shown = values[-30:]
+    prefix = "… " if len(values) > 30 else ""
+    return (
+        f"📅 Дата: <b>{fmt_date(d)}</b>\n"
+        f"🔢 Дзвінків: <b>{len(values)}</b>\n"
+        f"📊 Середнє (АТТ): <b>{fmt_num(round(a, 1))} сек</b> ({fmt_mmss(a)})\n"
+        f"⬇️ Найкоротший: {fmt_num(min(values))} | ⬆️ Найдовший: {fmt_num(max(values))}\n"
+        f"📝 Значення: {prefix}{', '.join(fmt_num(v) for v in shown)}"
+        + extra
+    )
+
+
+HELP_TEXT = (
+    "Привіт! Я допомагаю контролювати АТТ 📞\n\n"
+    "Як користуватись:\n"
+    "1️⃣ За замовчуванням я записую на <b>сьогодні</b>. Щоб записати на іншу дату - "
+    f"натисни «{BTN_DATE}».\n"
+    "2️⃣ Після кожної розмови просто впиши її тривалість:\n"
+    "    • у секундах: <code>215</code>\n"
+    "    • або хв:сек: <code>3:35</code>\n"
+    "    • можна кілька одразу через пробіл: <code>180 240 3:10</code>\n"
+    "3️⃣ Я одразу покажу твоє середнє за дату.\n\n"
+    f"«{BTN_UNDO}» - якщо помилився з останнім числом.\n"
+    f"«{BTN_RESULT}» - підсумок за обрану дату.\n"
+    f"«{BTN_HISTORY}» - середнє по днях.\n"
+    f"«{BTN_GOAL}» - задати свою ціль АТТ на місяць.\n"
+    f"«{BTN_REMIND}» - нагадування, якщо за день ще нічого не внесено."
+)
 
 # --------------------------------------------------------------------------- #
-#  Хендлери команд і колбеків календаря
+#  Обробники
 # --------------------------------------------------------------------------- #
 
 @dp.message(CommandStart())
+@dp.message(Command("help"))
 async def cmd_start(message: Message) -> None:
-    today = date.today()
+    user = get_user(message.chat.id)
+    d = active_date(user)
+    save_data()
+    await message.answer(HELP_TEXT, reply_markup=main_keyboard())
+    await message.answer(f"Зараз записую на: <b>{fmt_date(d)}</b>")
+
+
+@dp.message(Command("date"))
+@dp.message(F.text.in_({BTN_DATE, OLD_BTN_ADD}))
+async def btn_date(message: Message) -> None:
+    user = get_user(message.chat.id)
+    d = active_date(user)
+    save_data()
     await message.answer(
-        "🗓 Оберіть дату для ведення обліку:",
-        reply_markup=build_calendar(today.year, today.month),
+        f"Зараз обрано: <b>{fmt_date(d)}</b>\nОбери дату в календарі 👇 (✓ - дні, де вже є записи)",
+        reply_markup=build_calendar(d.year, d.month, user),
     )
+
+
+@dp.message(F.text == BTN_TODAY)
+async def btn_today(message: Message) -> None:
+    user = get_user(message.chat.id)
+    set_active_date(user, today())
+    save_data()
+    values = user["days"].get(today().isoformat(), [])
+    await message.answer(
+        "✅ Записую на сьогодні.\n\n" + day_summary(today(), values, user),
+        reply_markup=main_keyboard(),
+    )
+
+
+@dp.message(Command("result"))
+@dp.message(F.text.in_({BTN_RESULT, "📋 Переглянути результат"}))
+async def btn_result(message: Message) -> None:
+    user = get_user(message.chat.id)
+    d = active_date(user)
+    save_data()
+    await message.answer(day_summary(d, user["days"].get(d.isoformat(), []), user), reply_markup=main_keyboard())
+
+
+@dp.message(Command("history"))
+@dp.message(F.text == BTN_HISTORY)
+async def btn_history(message: Message) -> None:
+    user = get_user(message.chat.id)
+    days = sorted((k for k, v in user["days"].items() if v), reverse=True)[:7]
+    if not days:
+        await message.answer("Поки що немає жодного запису.", reply_markup=main_keyboard())
+        return
+    lines = ["📈 <b>Середнє по днях</b> (останні 7 днів із записами):", ""]
+    for k in days:
+        vals = user["days"][k]
+        lines.append(f"{fmt_date(date.fromisoformat(k))} - <b>{fmt_num(round(avg(vals), 1))}</b> сек ({len(vals)} дзв.)")
+    await message.answer("\n".join(lines), reply_markup=main_keyboard())
+
+
+@dp.message(Command("undo"))
+@dp.message(F.text == BTN_UNDO)
+async def btn_undo(message: Message) -> None:
+    user = get_user(message.chat.id)
+    d = active_date(user)
+    values = user["days"].get(d.isoformat(), [])
+    if not values:
+        await message.answer(f"За {fmt_date(d)} ще немає записів - нічого видаляти.", reply_markup=main_keyboard())
+        return
+    removed = values.pop()
+    save_data()
+    await message.answer(
+        f"↩️ Видалив останнє значення: {fmt_num(removed)}\n\n" + day_summary(d, values, user),
+        reply_markup=main_keyboard(),
+    )
+
+
+@dp.message(Command("clear"))
+@dp.message(F.text == BTN_CLEAR)
+async def btn_clear(message: Message) -> None:
+    user = get_user(message.chat.id)
+    d = active_date(user)
+    save_data()
+    if not user["days"].get(d.isoformat()):
+        await message.answer(f"За {fmt_date(d)} і так немає записів.", reply_markup=main_keyboard())
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Так, очистити", callback_data=f"clear_yes:{d.isoformat()}"),
+        InlineKeyboardButton(text="Ні", callback_data="clear_no"),
+    ]])
+    await message.answer(f"Точно видалити всі записи за <b>{fmt_date(d)}</b>?", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("clear_yes:"))
+async def cb_clear_yes(cb: CallbackQuery) -> None:
+    user = get_user(cb.message.chat.id)
+    key = cb.data.split(":", 1)[1]
+    user["days"].pop(key, None)
+    save_data()
+    await cb.message.edit_text(f"🗑 Записи за {fmt_date(date.fromisoformat(key))} очищено.")
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "clear_no")
+async def cb_clear_no(cb: CallbackQuery) -> None:
+    await cb.message.edit_text("Ок, нічого не видаляю 👍")
+    await cb.answer()
 
 
 @dp.callback_query(F.data == "cal_ignore")
-async def cal_ignore(callback: CallbackQuery) -> None:
-    await callback.answer()
+async def cb_ignore(cb: CallbackQuery) -> None:
+    await cb.answer()
 
 
 @dp.callback_query(F.data.startswith("cal_nav:"))
-async def cal_nav(callback: CallbackQuery) -> None:
+async def cb_nav(cb: CallbackQuery) -> None:
+    _, y, m = cb.data.split(":")
+    user = get_user(cb.message.chat.id)
     try:
-        _, year_s, month_s, action = callback.data.split(":")
-        year, month = int(year_s), int(month_s)
-    except (ValueError, AttributeError):
-        await callback.answer("Помилка навігації, спробуйте /start ще раз.", show_alert=True)
-        return
-
-    delta = -1 if action == "prev" else 1
-    year, month = shift_month(year, month, delta)
-
-    await callback.message.edit_reply_markup(reply_markup=build_calendar(year, month))
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "cal_today")
-async def cal_today(callback: CallbackQuery) -> None:
-    today = date.today()
-    await _select_date(callback, today.year, today.month, today.day)
+        await cb.message.edit_reply_markup(reply_markup=build_calendar(int(y), int(m), user))
+    except Exception:
+        pass
+    await cb.answer()
 
 
 @dp.callback_query(F.data.startswith("cal_day:"))
-async def cal_day(callback: CallbackQuery) -> None:
-    try:
-        _, year_s, month_s, day_s = callback.data.split(":")
-        year, month, day = int(year_s), int(month_s), int(day_s)
-    except (ValueError, AttributeError):
-        await callback.answer("Помилка вибору дати, спробуйте /start ще раз.", show_alert=True)
+async def cb_day(cb: CallbackQuery) -> None:
+    d = date.fromisoformat(cb.data.split(":", 1)[1])
+    if d > today():
+        await cb.answer("Майбутню дату обрати не можна 🙂", show_alert=True)
         return
-    await _select_date(callback, year, month, day)
-
-
-async def _select_date(callback: CallbackQuery, year: int, month: int, day: int) -> None:
+    user = get_user(cb.message.chat.id)
+    set_active_date(user, d)
+    save_data()
+    values = user["days"].get(d.isoformat(), [])
+    note = "" if d == today() else "\n\nℹ️ Завтра я автоматично повернусь на поточну дату."
     try:
-        chosen = date(year, month, day)
-    except ValueError:
-        await callback.answer("Такої дати не існує 🙃", show_alert=True)
-        return
+        await cb.message.edit_text(
+            f"✅ Обрано дату: <b>{fmt_date(d)}</b>\nТепер просто вписуй тривалість розмов.\n\n"
+            + day_summary(d, values, user) + note
+        )
+    except Exception:
+        pass
+    await cb.answer("Дату обрано ✅")
 
-    chat_id = callback.message.chat.id
-    existing = user_data.get(chat_id)
 
-    # Якщо для цієї ж дати вже є накопичені числа — не втрачаємо їх.
-    if existing and existing.get("date") == chosen.isoformat():
-        numbers = existing["numbers"]
-    else:
-        numbers = []
-
-    user_data[chat_id] = {"date": chosen.isoformat(), "numbers": numbers}
-
-    text = (
-        f"✅ Обрано дату: <b>{chosen.strftime('%d.%m.%Y')}</b>"
-        f"{format_average_line(numbers)}\n\n"
-        f"Надсилайте числа для запису (можна з комою: 12,5).\n"
-        f"Щоб змінити дату — /start"
+@dp.message(Command("goal"))
+@dp.message(F.text == BTN_GOAL)
+async def btn_goal(message: Message) -> None:
+    user = get_user(message.chat.id)
+    t = today()
+    goal = get_goal(user, t)
+    user["awaiting_goal"] = True
+    save_data()
+    now = f"Зараз ціль на {MONTHS_GEN[t.month - 1]}: <b>{fmt_num(goal)} сек</b>.\n" if goal else ""
+    await message.answer(
+        f"{now}🎯 Впиши свою ціль АТТ на {MONTHS_GEN[t.month - 1]} у секундах (напр. <code>219</code>) "
+        "або хв:сек (<code>3:39</code>).\nЩоб скасувати - натисни будь-яку кнопку внизу.",
+        reply_markup=main_keyboard(),
     )
 
+
+def reminder_keyboard(current: int | None) -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for h in range(8, 23):
+        label = f"{h}:00" + (" ✓" if current == h else "")
+        row.append(InlineKeyboardButton(text=label, callback_data=f"rem:{h}"))
+        if len(row) == 5:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text="🔕 Вимкнути" + (" ✓" if current is None else ""), callback_data="rem:off")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("remind"))
+@dp.message(F.text == BTN_REMIND)
+async def btn_remind(message: Message) -> None:
+    user = get_user(message.chat.id)
+    cur = user.get("remind_hour")
+    state = f"Зараз нагадування о <b>{cur}:00</b>." if cur is not None else "Зараз нагадування вимкнене."
+    await message.answer(
+        f"⏰ {state}\nОбери годину. Якщо до цього часу за сьогодні не буде жодного запису - я нагадаю.",
+        reply_markup=reminder_keyboard(cur),
+    )
+
+
+@dp.callback_query(F.data.startswith("rem:"))
+async def cb_remind(cb: CallbackQuery) -> None:
+    user = get_user(cb.message.chat.id)
+    val = cb.data.split(":", 1)[1]
+    if val == "off":
+        user.pop("remind_hour", None)
+        text = "🔕 Нагадування вимкнене."
+    else:
+        user["remind_hour"] = int(val)
+        if datetime.now(TZ).hour >= int(val):
+            user["last_reminded"] = today().isoformat()  # сьогодні вже пізно, почнемо з завтра
+        text = f"✅ Нагадаю о <b>{val}:00</b>, якщо за день ще не буде жодного запису."
+    save_data()
     try:
-        await callback.message.edit_text(text)
+        await cb.message.edit_text(text)
     except Exception:
-        # Наприклад, якщо текст не змінився — Telegram кине помилку "message is not modified".
         pass
-
-    await callback.answer("Дату обрано ✅")
-
-
-# --------------------------------------------------------------------------- #
-#  Обробка чисел
-# --------------------------------------------------------------------------- #
-
-def try_parse_number(raw_text: str) -> float | None:
-    """Парсить число з тексту, замінюючи кому на крапку. Повертає None, якщо не число."""
-    cleaned = raw_text.strip().replace(",", ".").replace(" ", "")
-    if not cleaned:
-        return None
-    try:
-        return float(cleaned)
-    except ValueError:
-        return None
+    await cb.answer()
 
 
 @dp.message(F.text)
 async def handle_text(message: Message) -> None:
-    text = (message.text or "").strip()
-
-    # Невідомі команди (не /start) не намагаємось парсити як число.
+    text = message.text.strip()
     if text.startswith("/"):
-        await message.answer("Невідома команда. Щоб почати — /start")
+        await message.answer("Не знаю такої команди 🤔 Натисни /start", reply_markup=main_keyboard())
         return
 
-    chat_id = message.chat.id
-    entry = user_data.get(chat_id)
-
-    if entry is None:
-        await message.answer("Спочатку оберіть дату за допомогою команди /start 🗓")
-        return
-
-    value = try_parse_number(text)
-    if value is None:
+    user = get_user(message.chat.id)
+    if user.pop("awaiting_goal", False):
+        vals = parse_values(text)
+        if not vals or len(vals) != 1 or not (30 <= vals[0] <= 1800):
+            save_data()
+            await message.answer(
+                f"⚠️ Не схоже на ціль. Натисни «{BTN_GOAL}» ще раз і впиши одне число, напр. <code>219</code>.",
+                reply_markup=main_keyboard(),
+            )
+            return
+        t = today()
+        user.setdefault("goals", {})[month_key(t)] = vals[0]
+        save_data()
         await message.answer(
-            "⚠️ Це не схоже на число. Надішліть, будь ласка, число "
-            "(наприклад: 72 або 72,5)."
+            f"🎯 Ціль на {MONTHS_GEN[t.month - 1]}: <b>{fmt_num(vals[0])} сек</b> ({fmt_mmss(vals[0])}).\n"
+            + month_line(user, t),
+            reply_markup=main_keyboard(),
         )
         return
 
-    numbers = entry["numbers"]
-    old_avg = sum(numbers) / len(numbers) if numbers else None
+    values = parse_values(text)
+    if values is None:
+        await message.answer(
+            "⚠️ Це не схоже на тривалість розмови.\n"
+            "Впиши число в секундах (<code>215</code>) або хв:сек (<code>3:35</code>).\n"
+            "Для інших дій - кнопки внизу 👇",
+            reply_markup=main_keyboard(),
+        )
+        return
 
-    numbers.append(value)
-    new_avg = sum(numbers) / len(numbers)
+    d = active_date(user)
+    lst = user["days"].setdefault(d.isoformat(), [])
+    old = avg(lst)
+    lst.extend(values)
+    save_data()
+    new = avg(lst)
 
-    if old_avg is None:
-        phrase = "Записав перше значення для цієї дати. Продовжуй у тому ж дусі! 💪"
-    elif new_avg < old_avg:
+    if old is None:
+        phrase = random.choice(PHRASES_FIRST)
+    elif round(new, 2) < round(old, 2):
         phrase = random.choice(PHRASES_DOWN)
-    elif new_avg > old_avg:
+    elif round(new, 2) > round(old, 2):
         phrase = random.choice(PHRASES_UP)
     else:
         phrase = random.choice(PHRASES_SAME)
 
-    date_str = datetime.fromisoformat(entry["date"]).strftime("%d.%m.%Y")
-    numbers_str = ", ".join(f"{n:g}" for n in numbers)
+    await message.answer(f"{phrase}\n\n{day_summary(d, lst, user)}", reply_markup=main_keyboard())
 
-    reply = (
-        f"{phrase}\n\n"
-        f"📅 Дата: {date_str}\n"
-        f"🔢 Значення ({len(numbers)}): {numbers_str}\n"
-        f"📊 Середнє: <b>{new_avg:.3f}</b>"
-    )
-    await message.answer(reply)
+
+@dp.message()
+async def handle_other(message: Message) -> None:
+    await message.answer("Я розумію лише числа і кнопки внизу 🙂", reply_markup=main_keyboard())
 
 
 # --------------------------------------------------------------------------- #
-#  Міні веб-сервер для утримання сервісу на Render (health-check / keep-alive)
+#  Запуск (Render: health-сервер + polling з автоперезапуском)
 # --------------------------------------------------------------------------- #
 
-async def health(request: web.Request) -> web.Response:
-    return web.Response(text="OK: bot is running")
+async def health(_request: web.Request) -> web.Response:
+    return web.Response(text="ok")
 
 
-async def start_web_server() -> None:
+async def start_web() -> None:
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
-
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    logger.info("Health-check веб-сервер запущено на порту %s", PORT)
+    port = int(os.environ.get("PORT", "10000"))
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    log.info("Health-сервер на порту %s", port)
 
 
-# --------------------------------------------------------------------------- #
-#  Точка входу з автоматичним перезапуском поллінгу при збоях
-# --------------------------------------------------------------------------- #
-
-async def main() -> None:
-    await start_web_server()
-
+async def reminder_loop(bot: Bot) -> None:
     while True:
         try:
-            await bot.delete_webhook(drop_pending_updates=True)
-            logger.info("Бот запущений, починаю polling...")
-            await dp.start_polling(bot)
-        except asyncio.CancelledError:
-            raise
+            now = datetime.now(TZ)
+            t = now.date().isoformat()
+            for chat_id, user in list(DATA.items()):
+                h = user.get("remind_hour")
+                if h is None or now.hour < h or user.get("last_reminded") == t:
+                    continue
+                user["last_reminded"] = t
+                save_data()
+                if user.get("days", {}).get(t):
+                    continue
+                try:
+                    await bot.send_message(
+                        int(chat_id),
+                        "⏰ Ти сьогодні ще не вносив розмови.\nВпиши тривалість дзвінків - і я порахую твій АТТ 📞",
+                        reply_markup=main_keyboard(),
+                    )
+                except Exception:
+                    log.exception("Не вдалось надіслати нагадування %s", chat_id)
         except Exception:
-            logger.exception("Polling впав з помилкою, перезапуск через 5 секунд...")
+            log.exception("Помилка в циклі нагадувань")
+        await asyncio.sleep(30)
+
+
+async def main() -> None:
+    token = os.environ.get("BOT_TOKEN")
+    if not token:
+        raise RuntimeError("Не задано BOT_TOKEN у змінних середовища")
+    await start_web()
+    bot = Bot(token=token, default=DefaultBotProperties(parse_mode="HTML"))
+    asyncio.create_task(reminder_loop(bot))
+    while True:
+        try:
+            await bot.delete_webhook(drop_pending_updates=False)
+            await dp.start_polling(bot, handle_signals=False)
+        except Exception:
+            log.exception("Polling впав, перезапуск через 5 сек")
             await asyncio.sleep(5)
 
 
